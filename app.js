@@ -547,7 +547,7 @@ function renderSavings() {
 
   log.innerHTML = '';
   if (!db.transactions.length) {
-    log.innerHTML = '<li><span>No entries logged yet — add your first peso above!</span></li>';
+    log.innerHTML = '<li><span>No entries logged yet</span></li>';
     return;
   }
 
