@@ -253,18 +253,39 @@ function initVibeControls() {
 }
 
 /* ==================== 3. CLICKABLE PHOTO SLOTS ==================== */
-let pendingSlotKey = null;
 
-function renderPhotos() {
-  Object.keys(db.photos).forEach((slotKey) => {
+let pendingSlotKey = null;
+const photoSessionUrls = {};
+
+async function getPhotoSrc(slotKey, fallbackDataUrl) {
+  if (photoSessionUrls[slotKey]) return photoSessionUrls[slotKey];
+  const blob = await idbGet(IDB_PHOTO_STORE, slotKey).catch(() => null);
+  if (blob instanceof Blob) {
+    const url = URL.createObjectURL(blob);
+    photoSessionUrls[slotKey] = url;
+    return url;
+  }
+  return fallbackDataUrl || '';
+}
+
+async function renderPhotos() {
+  const keys = new Set([
+    ...Object.keys(db.photos || {}),
+    ...Array.from(document.querySelectorAll('[data-slot]')).map((el) => el.dataset.slot)
+  ]);
+
+  for (const slotKey of keys) {
+    if (slotKey.startsWith('poster-')) continue;
     const imgEl = document.getElementById('img-' + slotKey);
     const phEl = document.getElementById('ph-' + slotKey);
-    if (imgEl && db.photos[slotKey]) {
-      imgEl.src = db.photos[slotKey];
+    if (!imgEl) continue;
+    const src = await getPhotoSrc(slotKey, db.photos?.[slotKey]);
+    if (src) {
+      imgEl.src = src;
       imgEl.classList.remove('hidden');
       if (phEl) phEl.classList.add('hidden');
     }
-  });
+  }
 }
 
 function initPhotoSlots() {
@@ -279,21 +300,32 @@ function initPhotoSlots() {
     });
   });
 
-  picker.addEventListener('change', (e) => {
-    const file = e.target.files[0];
+  picker.addEventListener('change', async (e) => {
+    const file = e.target.files?.[0];
     if (!file || !pendingSlotKey) return;
+    const slotKey = pendingSlotKey;
+
+    if (photoSessionUrls[slotKey]) {
+      URL.revokeObjectURL(photoSessionUrls[slotKey]);
+      delete photoSessionUrls[slotKey];
+    }
+    await idbPut(IDB_PHOTO_STORE, slotKey, file).catch(() => {});
+    photoSessionUrls[slotKey] = URL.createObjectURL(file);
+
+   if (slotKey.startsWith('poster-')) {
+   const idx = Number(slotKey.split('-')[1]);
+   db.top4[idx].img = '';
+   db.top4[idx].hasImg = true;
+   renderTop4();
+ } else {
+      db.photos[slotKey] = true;
+      await renderPhotos();
+    }
+    saveDB();
+
     const reader = new FileReader();
     reader.onload = () => {
-      if (pendingSlotKey.startsWith('poster-')) {
-        const idx = Number(pendingSlotKey.split('-')[1]);
-        db.top4[idx].img = reader.result;
-        renderTop4();
-      } else {
-        db.photos[pendingSlotKey] = reader.result;
-        renderPhotos();
-      }
-      saveDB();
-      addRecordItem(file.name, '🖼️ Photo', 'Frame: ' + pendingSlotKey, reader.result);
+      addRecordItem(file.name, '🖼️ Photo', 'Frame: ' + slotKey, reader.result);
     };
     reader.readAsDataURL(file);
   });
@@ -345,24 +377,54 @@ function initVideoTV() {
   const ytBtn = document.getElementById('btn-load-yt');
   const ytInput = document.getElementById('yt-url');
   const vidPicker = document.getElementById('local-vid-picker');
+  if (!screen) return;
+
+  let activeTvUrl = '';
+  const setTvUrl = (nextUrl) => {
+    if (activeTvUrl) URL.revokeObjectURL(activeTvUrl);
+    activeTvUrl = nextUrl;
+  };
+
+  async function restoreVideoOfTheDay() {
+    if (db.videoOfTheDay?.kind === 'yt' && db.videoOfTheDay.ytId) {
+      screen.innerHTML = `<iframe src="https://www.youtube.com/embed/${db.videoOfTheDay.ytId}" allowfullscreen></iframe>`;
+      return;
+    }
+    if (db.videoOfTheDay?.kind === 'local') {
+      const blob = await idbGet(IDB_TV_STORE, TV_ACTIVE_KEY).catch(() => null);
+      if (blob) {
+        const url = URL.createObjectURL(blob);
+        setTvUrl(url);
+        screen.innerHTML = `<video src="${url}" controls loop playsinline></video>`;
+      }
+    }
+  }
 
   ytBtn?.addEventListener('click', () => {
     const url = ytInput.value.trim();
     const match = url.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([a-zA-Z0-9_-]{6,})/);
     if (!match) return alert('Paste a valid YouTube link!');
+    setTvUrl('');
+    db.videoOfTheDay = { kind: 'yt', ytId: match[1] };
+    saveDB();
     screen.innerHTML = `<iframe src="https://www.youtube.com/embed/${match[1]}" allowfullscreen></iframe>`;
     addRecordItem(`YouTube Clip (${match[1]})`, '📼 Video', url, '');
   });
 
-  vidPicker?.addEventListener('change', (e) => {
+  vidPicker?.addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file) return;
+    await idbPut(IDB_TV_STORE, TV_ACTIVE_KEY, file);
+    db.videoOfTheDay = { kind: 'local', name: file.name };
+    saveDB();
     const vidUrl = URL.createObjectURL(file);
+    setTvUrl(vidUrl);
     screen.innerHTML = `<video src="${vidUrl}" controls autoplay loop playsinline></video>`;
     addRecordItem(file.name, '📼 Video', 'Local video clip', '');
   });
-}
 
+  restoreVideoOfTheDay();
+}
 /* ==================== 6. MULTI-PLAYLIST WINAMP ==================== */
 const sessionUrls = {};
 let trackIndex = 0;
@@ -512,13 +574,25 @@ function initWinampAndVinyl() {
     syncPlayerUI();
   });
 
+  const spotifyBox = document.getElementById('spotify-box');
   document.getElementById('btn-spotify')?.addEventListener('click', () => {
     const raw = document.getElementById('spotify-link').value.trim();
     const m = raw.match(/open\.spotify\.com\/(track|playlist|album)\/([a-zA-Z0-9]+)/);
     if (!m) return alert('Paste a valid Spotify track, album, or playlist URL!');
     if (titleEl) titleEl.textContent = 'SPOTIFY STREAM';
-    document.getElementById('spotify-box').innerHTML =
-      `<iframe src="https://open.spotify.com/embed/${m[1]}/${m[2]}?theme=0" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy"></iframe>`;
+    if (spotifyBox) {
+      spotifyBox.innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+          <a href="${raw}" target="_blank" rel="noopener" class="amp-key" style="text-decoration:none;">↗ Open in Spotify</a>
+          <button type="button" class="tiny-sq" id="btn-clear-spotify" title="Remove Spotify box">✕</button>
+        </div>
+        <iframe src="https://open.spotify.com/embed/${m[1]}/${m[2]}?theme=0" allow="autoplay; clipboard-write; encrypted-media; fullscreen; picture-in-picture" loading="lazy"></iframe>
+      `;
+      spotifyBox.querySelector('#btn-clear-spotify')?.addEventListener('click', () => {
+        spotifyBox.innerHTML = '';
+        document.getElementById('spotify-link').value = '';
+      });
+    }
     addRecordItem(`Spotify ${m[1]} (${m[2]})`, '🔗 Link', raw, '');
   });
 
@@ -604,17 +678,35 @@ function renderTop4() {
   const loopItems = db.top4.concat(db.top4);
   loopItems.forEach((item, i) => {
     const idx = i % db.top4.length;
+    const posterKey = 'poster-' + idx;
+    const cachedSrc = photoSessionUrls[posterKey] || item.img || '';
+
     const card = document.createElement('div');
     card.className = 'poster-item';
     card.innerHTML =
       `<div class="poster-pic" data-poster-idx="${idx}" title="Click to upload poster/cover">` +
-      (item.img
-        ? `<img src="${item.img}" alt="${escapeHtml(item.title)}" style="width:100%;height:100%;object-fit:cover;" />`
+      (cachedSrc
+        ? `<img src="${cachedSrc}" alt="${escapeHtml(item.title)}" style="width:100%;height:100%;object-fit:cover;" />`
         : '<div class="slot-placeholder"><span>🎬</span><small>+ cover</small></div>') +
       `</div><span class="poster-title" title="Click to rename">${escapeHtml(item.title)}</span>`;
 
+    if (!cachedSrc && item.hasImg) {
+      const imgEl = card.querySelector('.poster-pic img') || (() => {
+        const el = document.createElement('img');
+        el.alt = item.title;
+        el.style.cssText = 'width:100%;height:100%;object-fit:cover;';
+        const pic = card.querySelector('.poster-pic');
+        pic.innerHTML = '';
+        pic.appendChild(el);
+        return el;
+      })();
+      getPhotoSrc(posterKey, '').then((src) => {
+        if (src) imgEl.src = src;
+      });
+    }
+
     card.querySelector('[data-poster-idx]').addEventListener('click', () => {
-      pendingSlotKey = 'poster-' + idx;
+      pendingSlotKey = posterKey;
       picker.value = '';
       picker.click();
     });
@@ -662,7 +754,6 @@ function renderTop4() {
     row.appendChild(card);
   });
 }
-
 function renderZineAndQuests() {
   const feed = document.getElementById('zine-feed');
   if (feed) {
@@ -780,6 +871,9 @@ const IDB_NAME = 'softea_media_db';
 const IDB_STORE = 'tracks';
 const IDB_DVD_STORE = 'dvd_discs';
 const IDB_EPUB_STORE = 'epubs';
+const IDB_TV_STORE = 'tv_clips';
+const IDB_PHOTO_STORE = 'photos';
+const TV_ACTIVE_KEY = 'video-of-the-day';
 if (!Array.isArray(db.dvdLibrary)) db.dvdLibrary = [];
 if (!Array.isArray(db.epubLibrary)) db.epubLibrary = [];
 if (!Array.isArray(db.epubBookmarks)) db.epubBookmarks = [];
@@ -788,12 +882,14 @@ if (!Array.isArray(db.closetStash)) db.closetStash = [];
 
 function openMediaDB() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(IDB_NAME, 3);
+    const req = indexedDB.open(IDB_NAME, 4);
     req.onupgradeneeded = () => {
       const idb = req.result;
       if (!idb.objectStoreNames.contains(IDB_STORE)) idb.createObjectStore(IDB_STORE);
       if (!idb.objectStoreNames.contains(IDB_DVD_STORE)) idb.createObjectStore(IDB_DVD_STORE);
       if (!idb.objectStoreNames.contains(IDB_EPUB_STORE)) idb.createObjectStore(IDB_EPUB_STORE);
+      if (!idb.objectStoreNames.contains(IDB_TV_STORE)) idb.createObjectStore(IDB_TV_STORE);
+      if (!idb.objectStoreNames.contains(IDB_PHOTO_STORE)) idb.createObjectStore(IDB_PHOTO_STORE);
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
